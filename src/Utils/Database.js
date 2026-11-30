@@ -3,6 +3,43 @@ const Schema = mongoose.Schema
 const crypto = require('crypto')
 const provDatabaseDebug = require('debug')('provider:database')
 
+// MongoDB-compatible stores (notably AWS DocumentDB) reject field names that contain '.' or start with '$'.
+// Claims copied from LTI tokens can carry such keys (vendor extensions, custom parameters), so document keys
+// are escaped on write and unescaped on read using look-alike full-width characters.
+const DOT = '.'
+const DOLLAR = '$'
+const ESCAPED_DOT = '\uFF0E' // FULLWIDTH FULL STOP
+const ESCAPED_DOLLAR = '\uFF04' // FULLWIDTH DOLLAR SIGN
+
+const isPlainObject = value => {
+  if (value === null || typeof value !== 'object') return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+// Rebuilds plain objects and arrays with every key passed through mapKey. Other values (Date, ObjectId,
+// Buffer, primitives) are returned as they are.
+const mapKeys = (value, mapKey) => {
+  if (Array.isArray(value)) return value.map(v => mapKeys(v, mapKey))
+  if (!isPlainObject(value)) return value
+  const mapped = {}
+  for (const [key, v] of Object.entries(value)) mapped[mapKey(key)] = mapKeys(v, mapKey)
+  return mapped
+}
+
+const escapeKey = key => {
+  const escaped = key.split(DOT).join(ESCAPED_DOT)
+  return escaped.startsWith(DOLLAR) ? ESCAPED_DOLLAR + escaped.slice(1) : escaped
+}
+
+const unescapeKey = key => {
+  const unescaped = key.split(ESCAPED_DOT).join(DOT)
+  return unescaped.startsWith(ESCAPED_DOLLAR) ? DOLLAR + unescaped.slice(1) : unescaped
+}
+
+const escapeKeys = value => mapKeys(value, escapeKey)
+const unescapeKeys = value => mapKeys(value, unescapeKey)
+
 /**
  * @description Collection of static methods to manipulate the database.
  */
@@ -193,9 +230,10 @@ class Database {
     if (!collection) throw new Error('MISSING_COLLECTION')
 
     const Model = mongoose.model(collection)
-    const result = await Model.find(query).select('-__v -_id')
+    let result = await Model.find(query).select('-__v -_id')
 
-    if (ENCRYPTIONKEY) {
+    if (!ENCRYPTIONKEY) result = result.map(doc => unescapeKeys(doc.toObject()))
+    else {
       for (const i in result) {
         const temp = result[i]
         result[i] = JSON.parse(await this.Decrypt(result[i].data, result[i].iv, ENCRYPTIONKEY))
@@ -222,7 +260,7 @@ class Database {
     if (!collection || !item || (ENCRYPTIONKEY && !index)) throw new Error('MISSING_PARAMS')
 
     const Model = mongoose.model(collection)
-    let newDocData = item
+    let newDocData
     if (ENCRYPTIONKEY) {
       const encrypted = await this.Encrypt(JSON.stringify(item), ENCRYPTIONKEY)
       newDocData = {
@@ -230,7 +268,7 @@ class Database {
         iv: encrypted.iv,
         data: encrypted.data
       }
-    }
+    } else newDocData = escapeKeys(item) // Encrypted items are a single string, so only plain items need escaping
     const newDoc = new Model(newDocData)
     await newDoc.save()
     return true
@@ -249,7 +287,7 @@ class Database {
     if (!collection || !item || (ENCRYPTIONKEY && !index)) throw new Error('MISSING_PARAMS')
 
     const Model = mongoose.model(collection)
-    let newDocData = item
+    let newDocData
     if (ENCRYPTIONKEY) {
       const encrypted = await this.Encrypt(JSON.stringify(item), ENCRYPTIONKEY)
       newDocData = {
@@ -257,7 +295,7 @@ class Database {
         iv: encrypted.iv,
         data: encrypted.data
       }
-    }
+    } else newDocData = escapeKeys(item) // Encrypted items are a single string, so only plain items need escaping
 
     await Model.replaceOne(query, newDocData, { upsert: true })
     return true
@@ -284,6 +322,11 @@ class Database {
         result[Object.keys(modification)[0]] = Object.values(modification)[0]
         newMod = await this.Encrypt(JSON.stringify(result), ENCRYPTIONKEY)
       }
+    } else {
+      // Top-level keys of the modification are field paths and stay as they are; only the keys inside each
+      // field's value are document data
+      newMod = {}
+      for (const [field, value] of Object.entries(modification)) newMod[field] = escapeKeys(value)
     }
 
     await Model.updateOne(query, newMod)

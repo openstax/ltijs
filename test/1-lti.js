@@ -3,6 +3,7 @@
 
 const jwt = require('jsonwebtoken')
 const nock = require('nock')
+const mongoose = require('mongoose')
 
 const chai = require('chai')
 const chaiAsPromised = require('chai-as-promised')
@@ -93,6 +94,7 @@ const signToken = (token, kid) => {
 }
 
 const lti = require('../dist/Provider/Provider')
+const { escapeKeys, unescapeKeys } = require('../dist/Utils/EscapeKeys')
 
 before(async function () {
   const chaiHttp = await import('chai-http')
@@ -515,5 +517,125 @@ describe('Testing LTI 1.3 flow', function () {
       const platformId = await platform.platformId()
       return expect(res.text).to.equal(platformId)
     })
+  })
+})
+
+describe('Testing storage of claim keys MongoDB does not allow', function () {
+  this.timeout(10000)
+
+  const keysetReply = {
+    keys: [
+      { kty: 'RSA', e: 'AQAB', kid: '123456', n: 'VrJSr-xli8NfuAdk_Wem5BARmmW4BpJvXBx3MbFY_0grH9Cd7OxBwVYSwI4P4yhL27upa1_FCRwLi3raOPSJOkHEDvFwtyYZMvdYcpDYTv6JRVqbgEyZtHa-vjL1wBqqW75yPDRoyZdnA8MWrfyRUOak53ZVWHRKgBnP53oXm7M' }
+    ]
+  }
+
+  // AGS endpoint claim as sent by Agilix Buzz, with a vendor extension key containing dots
+  const agilixEndpoint = {
+    scope: ['https://purl.imsglobal.org/spec/lti-ags/scope/score'],
+    lineitem: 'https://api.agilixbuzz.com/lti/ags/lineitems/1',
+    'https://api.agilixbuzz.com/lti-ags/progress': 'https://api.agilixbuzz.com/lti/ags/progress/1'
+  }
+
+  const dottedCustom = {
+    'course.section': 'A.1',
+    $x: 'dollar',
+    'a$.b': 'mid-dollar',
+    nested: { 'a.b': { $y: 'deep.value' } },
+    list: [{ 'c.d': 1 }, 'plain.string', [{ $z: 2 }]]
+  }
+
+  it('ValidPayload with dotted and $-prefixed claim keys. Expected to launch and return the original keys', async () => {
+    const token = JSON.parse(JSON.stringify(tokenValid))
+    token.nonce = encodeURIComponent([...Array(25)].map(_ => (Math.random() * 36 | 0).toString(36)).join``)
+    token['https://purl.imsglobal.org/spec/lti-ags/claim/endpoint'] = agilixEndpoint
+    token['https://purl.imsglobal.org/spec/lti/claim/custom'] = dottedCustom
+    token['https://purl.imsglobal.org/spec/lti/claim/tool_platform'] = { guid: 'buzz', 'ext.version': '1.0' }
+
+    const payload = signToken(token, '123456')
+    const state = encodeURIComponent([...Array(25)].map(_ => (Math.random() * 36 | 0).toString(36)).join``)
+    const url = await lti.appRoute()
+
+    lti.onConnect((token, req, res) => {
+      return res.send({ endpoint: token.platformContext.endpoint, custom: token.platformContext.custom, platformInfo: token.platformInfo })
+    })
+
+    nock('http://localhost/moodle').get('/keyset').reply(200, keysetReply)
+    return chai.request.execute(lti.app).post(url).type('json').send({ id_token: payload, state }).set('Cookie', ['state' + state + '=s%3Ahttp%3A%2F%2Flocalhost%2Fmoodle.fsJogjTuxtbJwvJcuG4esveQAlih67sfEltuwRM6MX0; Path=/; HttpOnly;', 'ltiaHR0cDovL2xvY2FsaG9zdC9tb29kbGVDbGllbnRJZDEy=s%3A2.ZezwPKtv3Uibp4A%2F6cN0UzbIQlhA%2BTAKvbtN%2FvgGaCI; Path=/; HttpOnly; SameSite=None']).then(res => {
+      expect(res).to.have.status(200)
+      expect(res.body.endpoint).to.deep.equal(agilixEndpoint)
+      expect(res.body.custom).to.deep.equal(dottedCustom)
+      expect(res.body.platformInfo).to.deep.equal({ guid: 'buzz', 'ext.version': '1.0' })
+    })
+  })
+
+  it('Database.Replace and Database.Get expected to round trip dotted and $-prefixed keys without changing values', async () => {
+    const query = { contextId: 'escape-roundtrip', user: 'escape-user' }
+    const item = { ...query, endpoint: agilixEndpoint, custom: dottedCustom }
+    await lti.Database.Replace(false, 'contexttoken', query, item)
+
+    const raw = await mongoose.model('contexttoken').collection.findOne(query)
+    expect(raw.endpoint).to.have.property('https://api\uFF0Eagilixbuzz\uFF0Ecom/lti-ags/progress', agilixEndpoint['https://api.agilixbuzz.com/lti-ags/progress'])
+    expect(raw.custom).to.have.property('\uFF04x', 'dollar')
+    expect(raw.custom).to.have.property('a$\uFF0Eb', 'mid-dollar')
+
+    const result = await lti.Database.Get(false, 'contexttoken', query)
+    expect(result).to.have.length(1)
+    expect(result[0].endpoint).to.deep.equal(agilixEndpoint)
+    expect(result[0].custom).to.deep.equal(dottedCustom)
+    expect(result[0].contextId).to.equal(query.contextId)
+  })
+
+  it('Database.Modify expected to escape nested keys of the modified value', async () => {
+    const query = { contextId: 'escape-roundtrip', user: 'escape-user' }
+    await lti.Database.Modify(false, 'contexttoken', query, { custom: { 'e.f': 'g.h' } })
+    const result = await lti.Database.Get(false, 'contexttoken', query)
+    expect(result[0].custom).to.deep.equal({ 'e.f': 'g.h' })
+    expect(result[0].endpoint).to.deep.equal(agilixEndpoint)
+  })
+
+  it('Database.Modify expected to pass update operators through untouched', async () => {
+    const query = { platformUrl: 'escape-operator-platform', clientId: 'escape-operator-client' }
+    await lti.Database.Replace(false, 'platform', query, { ...query, authConfig: { method: 'RSA_KEY', key: 'old' } })
+    await lti.Database.Modify(false, 'platform', query, { $set: { 'authConfig.key': 'new' } })
+
+    const raw = await mongoose.model('platform').collection.findOne(query)
+    expect(raw.authConfig).to.deep.equal({ method: 'RSA_KEY', key: 'new' })
+    expect(Object.keys(raw).some(k => k.includes('\uFF0E'))).to.equal(false)
+    await lti.Database.Delete('platform', query)
+  })
+
+  it('escapeKeys and unescapeKeys expected to keep a __proto__ key as an own property', () => {
+    const item = JSON.parse('{"custom":{"__proto__":{"vendorFlag":true},"a.b":1}}')
+    for (const mapped of [escapeKeys(item), unescapeKeys(item)]) {
+      expect(Object.getPrototypeOf(mapped.custom)).to.equal(Object.prototype)
+      expect(mapped.custom.vendorFlag).to.equal(undefined)
+      expect(Object.prototype.hasOwnProperty.call(mapped.custom, '__proto__')).to.equal(true)
+      expect(Object.getOwnPropertyDescriptor(mapped.custom, '__proto__').value).to.deep.equal({ vendorFlag: true })
+    }
+    expect(escapeKeys(item).custom).to.have.own.property('a\uFF0Eb', 1)
+  })
+
+  it('Database.Replace and Database.Get expected to not turn a __proto__ key into a prototype', async () => {
+    const query = { contextId: 'escape-proto', user: 'escape-user' }
+    const custom = JSON.parse('{"__proto__":{"vendorFlag":true},"a.b":1}')
+    await lti.Database.Replace(false, 'contexttoken', query, { ...query, custom })
+
+    // Mongoose itself drops '__proto__' keys on save, so only the prototype and the other keys can be checked
+    const raw = await mongoose.model('contexttoken').collection.findOne(query)
+    expect(raw.custom).to.not.have.own.property('vendorFlag')
+    const result = await lti.Database.Get(false, 'contexttoken', query)
+    const stored = result[0].custom
+    expect(Object.getPrototypeOf(stored)).to.equal(Object.prototype)
+    expect(stored.vendorFlag).to.equal(undefined)
+    expect(stored['a.b']).to.equal(1)
+  })
+
+  it('Database.Get expected to return keys of documents written before escaping unchanged', async () => {
+    const query = { contextId: 'escape-legacy', user: 'escape-user' }
+    const legacyCustom = { 'percent%2Ekey': 'a%20b', 'odd key!': 'x', 'mid$dollar': 'y', nested: { '%24z': 1 } }
+    await mongoose.model('contexttoken').collection.insertOne({ ...query, custom: legacyCustom })
+
+    const result = await lti.Database.Get(false, 'contexttoken', query)
+    expect(result[0].custom).to.deep.equal(legacyCustom)
   })
 })

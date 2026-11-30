@@ -2,6 +2,7 @@ const mongoose = require('mongoose')
 const Schema = mongoose.Schema
 const crypto = require('crypto')
 const provDatabaseDebug = require('debug')('provider:database')
+const { escapeKeys, unescapeKeys } = require('./EscapeKeys')
 
 /**
  * @description Collection of static methods to manipulate the database.
@@ -193,9 +194,10 @@ class Database {
     if (!collection) throw new Error('MISSING_COLLECTION')
 
     const Model = mongoose.model(collection)
-    const result = await Model.find(query).select('-__v -_id')
+    let result = await Model.find(query).select('-__v -_id')
 
-    if (ENCRYPTIONKEY) {
+    if (!ENCRYPTIONKEY) result = result.map(doc => unescapeKeys(doc.toObject()))
+    else {
       for (const i in result) {
         const temp = result[i]
         result[i] = JSON.parse(await this.Decrypt(result[i].data, result[i].iv, ENCRYPTIONKEY))
@@ -222,7 +224,7 @@ class Database {
     if (!collection || !item || (ENCRYPTIONKEY && !index)) throw new Error('MISSING_PARAMS')
 
     const Model = mongoose.model(collection)
-    let newDocData = item
+    let newDocData
     if (ENCRYPTIONKEY) {
       const encrypted = await this.Encrypt(JSON.stringify(item), ENCRYPTIONKEY)
       newDocData = {
@@ -230,7 +232,7 @@ class Database {
         iv: encrypted.iv,
         data: encrypted.data
       }
-    }
+    } else newDocData = escapeKeys(item) // Encrypted items are a single string, so only plain items need escaping
     const newDoc = new Model(newDocData)
     await newDoc.save()
     return true
@@ -249,7 +251,7 @@ class Database {
     if (!collection || !item || (ENCRYPTIONKEY && !index)) throw new Error('MISSING_PARAMS')
 
     const Model = mongoose.model(collection)
-    let newDocData = item
+    let newDocData
     if (ENCRYPTIONKEY) {
       const encrypted = await this.Encrypt(JSON.stringify(item), ENCRYPTIONKEY)
       newDocData = {
@@ -257,7 +259,7 @@ class Database {
         iv: encrypted.iv,
         data: encrypted.data
       }
-    }
+    } else newDocData = escapeKeys(item) // Encrypted items are a single string, so only plain items need escaping
 
     await Model.replaceOne(query, newDocData, { upsert: true })
     return true
@@ -284,6 +286,12 @@ class Database {
         result[Object.keys(modification)[0]] = Object.values(modification)[0]
         newMod = await this.Encrypt(JSON.stringify(result), ENCRYPTIONKEY)
       }
+    } else {
+      // Top-level keys of the modification are field paths and stay as they are; only the keys inside each
+      // field's value are document data. Update operators ($set, $push...) pass through untouched: callers
+      // using them are responsible for their own keys.
+      newMod = {}
+      for (const [field, value] of Object.entries(modification)) newMod[field] = field.startsWith('$') ? value : escapeKeys(value)
     }
 
     await Model.updateOne(query, newMod)
